@@ -11,8 +11,14 @@ import { Input } from '@/components/ui/input';
 import type { ProviderModelGroup } from '@/types';
 import { findModelOption } from '@/lib/model-option-match';
 import { RUNTIME_IDS, type RuntimeId } from '@/lib/runtime/runtime-id';
+import { getPickerVisibleRuntimeIds } from '@/lib/runtime/runtime-catalog';
 import { ProviderBrandIcon } from '@/components/ui/provider-brand-icon';
 import { RuntimeIcon, runtimeTranslationKeys } from './RuntimeSelector';
+import {
+  AntigravityFirstUseDialog,
+  hasAcknowledgedAntigravityNotice,
+} from '@/components/antigravity/AntigravityFirstUseDialog';
+import { useAntigravityPlatform } from '@/hooks/useAntigravityPlatform';
 import {
   MODEL_ROUTE_FAVORITES_KEY,
   modelRouteFavoriteIdentity,
@@ -89,6 +95,10 @@ interface ModelSelectorDropdownProps {
   globalDefaultModel?: string;
   globalDefaultProvider?: string;
   runtimeApplied?: RuntimeId;
+  /** Optional allowlist of runtimes to display (e.g. ['codepilot_runtime'] for assistant chats). */
+  allowedRuntimes?: readonly RuntimeId[];
+  /** Exclude harness-only providers (env / codex_account) — used for assistant chats. */
+  excludeHarnessProviders?: boolean;
   onRuntimeChange?: (runtime: RuntimeId) => void;
   runtimeChangeDisabled?: boolean;
   isLoading?: boolean;
@@ -138,16 +148,42 @@ export function ModelSelectorDropdown({
   globalDefaultModel,
   globalDefaultProvider,
   runtimeApplied,
+  allowedRuntimes,
+  excludeHarnessProviders,
   onRuntimeChange,
   runtimeChangeDisabled,
   isLoading,
 }: ModelSelectorDropdownProps) {
+  const visibleRuntimeIds = useMemo(() => {
+    const pickerRuntimeIds = getPickerVisibleRuntimeIds();
+    return allowedRuntimes && allowedRuntimes.length > 0
+      ? pickerRuntimeIds.filter((id) => allowedRuntimes.includes(id))
+      : pickerRuntimeIds;
+  }, [allowedRuntimes]);
+  const effectiveProviderGroups = useMemo(
+    () => (excludeHarnessProviders
+      ? providerGroups.filter(
+          (g) => g.provider_id !== 'env'
+            && g.provider_id !== 'codex_account'
+            && g.provider_id !== 'antigravity_account',
+        )
+      : providerGroups),
+    [excludeHarnessProviders, providerGroups],
+  );
   const { t } = useTranslation();
+  const { isBetaPlatform: antigravityBetaPlatform } = useAntigravityPlatform(
+    visibleRuntimeIds.includes('antigravity_runtime'),
+  );
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [lane, setLane] = useState<PickerLane>(runtimeApplied ?? RUNTIME_IDS[0]);
   const [favorites, setFavorites] = useState<ModelRouteFavoriteV2[]>([]);
   const [recent, setRecent] = useState<RecentModelEntry[]>([]);
+  const [pendingNotice, setPendingNotice] = useState<
+    | { kind: 'runtime'; runtime: RuntimeId }
+    | { kind: 'model'; route: ModelRoute }
+    | null
+  >(null);
 
   const currentModelOption = findModelOption(modelOptions, currentModelValue) || modelOptions[0];
   const showLoading = isLoading || !currentModelOption;
@@ -168,11 +204,21 @@ export function ModelSelectorDropdown({
     const currentRaw = typeof window === 'undefined'
       ? null
       : localStorage.getItem(MODEL_ROUTE_FAVORITES_KEY);
-    const storedFavorites = parseModelRouteFavorites(currentRaw);
+    const storedFavorites = parseModelRouteFavorites(currentRaw).filter((fav) =>
+      visibleRuntimeIds.includes(fav.runtimeId)
+      && (
+        !excludeHarnessProviders
+        || (
+          fav.providerInstanceId !== 'env'
+          && fav.providerInstanceId !== 'codex_account'
+          && fav.providerInstanceId !== 'antigravity_account'
+        )
+      ),
+    );
     setFavorites(storedFavorites);
     setRecent(readRecentModels());
-    setLane(activeRuntime);
-  }, [runtimeApplied]);
+    setLane(visibleRuntimeIds.includes(activeRuntime) ? activeRuntime : visibleRuntimeIds[0]);
+  }, [excludeHarnessProviders, runtimeApplied, visibleRuntimeIds]);
 
   const favoriteIds = useMemo(
     () => new Set(favorites.map((favorite) =>
@@ -194,7 +240,7 @@ export function ModelSelectorDropdown({
   const routes = useMemo(() => {
     if (lane === 'favorites') {
       return favorites.flatMap((favorite, catalogOrder): ModelRoute[] => {
-        const group = providerGroups.find((candidate) =>
+        const group = effectiveProviderGroups.find((candidate) =>
           candidate.provider_id === favorite.providerInstanceId);
         const option = (group?.models as ModelOption[] | undefined)?.find((candidate) =>
           candidate.value === favorite.modelId);
@@ -232,7 +278,7 @@ export function ModelSelectorDropdown({
 
     let catalogOrder = 0;
     const live: ModelRoute[] = [];
-    for (const group of providerGroups) {
+    for (const group of effectiveProviderGroups) {
       for (const option of group.models as ModelOption[]) {
         const selectable = !option.supportedRuntimes
           || option.supportedRuntimes.includes(lane);
@@ -255,7 +301,7 @@ export function ModelSelectorDropdown({
       }
     }
     return live;
-  }, [favoriteIds, favorites, lane, providerGroups, recentTimes, t]);
+  }, [effectiveProviderGroups, favoriteIds, favorites, lane, recentTimes, t]);
 
   const visibleRoutes = useMemo(() => {
     const ranked = rankModelRoutes(routes, query);
@@ -281,14 +327,27 @@ export function ModelSelectorDropdown({
     return [...sections.values()];
   }, [visibleRoutes]);
 
-  const handleRuntimeSelect = useCallback((nextRuntime: RuntimeId) => {
-    if (runtimeChangeDisabled) return;
+  const applyRuntimeSelect = useCallback((nextRuntime: RuntimeId) => {
     setLane(nextRuntime);
     setQuery('');
     if (nextRuntime !== runtimeApplied) onRuntimeChange?.(nextRuntime);
-  }, [onRuntimeChange, runtimeApplied, runtimeChangeDisabled]);
+  }, [onRuntimeChange, runtimeApplied]);
 
-  const handleModelSelect = useCallback((route: ModelRoute) => {
+  const handleRuntimeSelect = useCallback((nextRuntime: RuntimeId) => {
+    if (runtimeChangeDisabled) return;
+    if (
+      nextRuntime === 'antigravity_runtime'
+      && nextRuntime !== runtimeApplied
+      && !hasAcknowledgedAntigravityNotice()
+    ) {
+      setOpen(false);
+      setPendingNotice({ kind: 'runtime', runtime: nextRuntime });
+      return;
+    }
+    applyRuntimeSelect(nextRuntime);
+  }, [applyRuntimeSelect, runtimeApplied, runtimeChangeDisabled]);
+
+  const applyModelSelect = useCallback((route: ModelRoute) => {
     if (!route.selectable || !route.option) return;
     if (route.runtimeId !== runtimeApplied) {
       if (runtimeChangeDisabled) return;
@@ -305,6 +364,21 @@ export function ModelSelectorDropdown({
     pushRecentModel(route.providerInstanceId, route.modelId);
     setOpen(false);
   }, [onModelChange, onProviderModelChange, onRuntimeChange, runtimeApplied, runtimeChangeDisabled]);
+
+  const handleModelSelect = useCallback((route: ModelRoute) => {
+    if (!route.selectable || !route.option) return;
+    if (
+      route.runtimeId === 'antigravity_runtime'
+      && route.runtimeId !== runtimeApplied
+      && !hasAcknowledgedAntigravityNotice()
+    ) {
+      if (runtimeChangeDisabled) return;
+      setOpen(false);
+      setPendingNotice({ kind: 'model', route });
+      return;
+    }
+    applyModelSelect(route);
+  }, [applyModelSelect, runtimeApplied, runtimeChangeDisabled]);
 
   const handleFavorite = useCallback((route: ModelRoute) => {
     const next = toggleModelRouteFavorite(favorites, {
@@ -324,7 +398,8 @@ export function ModelSelectorDropdown({
   }, [favorites]);
 
   return (
-    <Popover open={open} onOpenChange={handleOpenChange}>
+    <>
+      <Popover open={open} onOpenChange={handleOpenChange}>
       <PopoverTrigger asChild>
         <PromptInputButton
           disabled={showLoading}
@@ -386,27 +461,44 @@ export function ModelSelectorDropdown({
                 Runtime
               </div>
               {RUNTIME_IDS.map((runtimeId) => (
-                <button
-                  key={runtimeId}
-                  type="button"
-                  disabled={runtimeChangeDisabled}
-                  title={runtimeChangeDisabled
-                    ? t('composer.runtimeLocked' as TranslationKey)
-                    : undefined}
-                  onClick={() => handleRuntimeSelect(runtimeId)}
-                  className={cn(
-                    'flex h-10 w-full items-center gap-2 rounded-lg px-2 text-left text-xs disabled:cursor-not-allowed disabled:opacity-50',
-                    lane === runtimeId && 'bg-accent text-accent-foreground',
-                  )}
-                  aria-pressed={lane === runtimeId}
-                >
-                  <RuntimeIcon runtime={runtimeId} size={16} />
-                  <span className="truncate">{t(runtimeTranslationKeys(runtimeId).label)}</span>
-                </button>
+                !visibleRuntimeIds.includes(runtimeId) ? null : (
+                  <button
+                    key={runtimeId}
+                    type="button"
+                    disabled={runtimeChangeDisabled}
+                    title={runtimeChangeDisabled
+                      ? t('composer.runtimeLocked' as TranslationKey)
+                      : runtimeId === 'antigravity_runtime' && antigravityBetaPlatform
+                        ? t('antigravityPlatform.betaNotice' as TranslationKey)
+                        : undefined}
+                    onClick={() => handleRuntimeSelect(runtimeId)}
+                    className={cn(
+                      'flex h-10 w-full items-center gap-2 rounded-lg px-2 text-left text-xs disabled:cursor-not-allowed disabled:opacity-50',
+                      lane === runtimeId && 'bg-accent text-accent-foreground',
+                    )}
+                    aria-pressed={lane === runtimeId}
+                  >
+                    <RuntimeIcon runtime={runtimeId} size={16} />
+                    <span className="min-w-0 flex-1 truncate">{t(runtimeTranslationKeys(runtimeId).label)}</span>
+                    {runtimeId === 'antigravity_runtime' && antigravityBetaPlatform && (
+                      <span className="shrink-0 rounded-full bg-status-warning-muted px-1.5 py-0.5 text-[9px] font-medium text-status-warning-foreground">
+                        {t('antigravityPlatform.betaShort' as TranslationKey)}
+                      </span>
+                    )}
+                  </button>
+                )
               ))}
             </nav>
 
             <section className="min-w-0 p-3">
+              {lane === 'antigravity_runtime' && antigravityBetaPlatform && (
+                <div
+                  data-testid="antigravity-platform-beta-badge"
+                  className="mb-2.5 rounded-lg bg-status-warning-muted/60 px-2.5 py-1.5 text-[11px] font-medium text-status-warning-foreground"
+                >
+                  {t('antigravityPlatform.betaNotice' as TranslationKey)}
+                </div>
+              )}
               <div className="relative mb-3">
                 <MagnifyingGlass
                   size={15}
@@ -519,6 +611,21 @@ export function ModelSelectorDropdown({
           </div>
         </PopoverContent>
       )}
-    </Popover>
+      </Popover>
+      <AntigravityFirstUseDialog
+        open={pendingNotice !== null}
+        onCancel={() => setPendingNotice(null)}
+        onConfirm={() => {
+          const action = pendingNotice;
+          setPendingNotice(null);
+          if (!action) return;
+          if (action.kind === 'runtime') {
+            applyRuntimeSelect(action.runtime);
+          } else {
+            applyModelSelect(action.route);
+          }
+        }}
+      />
+    </>
   );
 }

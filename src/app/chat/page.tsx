@@ -217,6 +217,7 @@ function NewChatPageInner() {
     // already proved this pair is reachable under the active runtime
     // (it wouldn't have landed in `currentProviderId` otherwise).
     if (currentProviderId === 'codex_account') return true;
+    if (currentProviderId === 'antigravity_account') return true;
     // Same goes for OpenAI OAuth, which is also a virtual provider
     // (`/api/openai-oauth/status`-managed).
     if (currentProviderId === 'openai-oauth') return true;
@@ -345,6 +346,7 @@ function NewChatPageInner() {
   // aren't dragged back. The unmount cleanup below deactivates the guard and
   // aborts the in-flight send controller.
   const navGuardRef = useRef<FirstTurnNavGuard | null>(null);
+  // eslint-disable-next-line react-hooks/refs -- synchronous lazy initialization before first render
   if (!navGuardRef.current) navGuardRef.current = createFirstTurnNavGuard();
   useEffect(() => {
     const guard = navGuardRef.current;
@@ -375,6 +377,7 @@ function NewChatPageInner() {
     const controller = new AbortController();
     // Keep the provider preference intact while failing closed for the current
     // route until MessageInput resolves its model capability descriptor.
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronous send-gate reset on provider change
     setEffectiveContext1m(false);
     fetch(`/api/providers/options?providerId=${encodeURIComponent(pid)}`, { signal: controller.signal })
       .then(r => r.ok ? r.json() : null)
@@ -416,6 +419,7 @@ function NewChatPageInner() {
     // stayed disabled). Reset `modelReady` for the duration of the new
     // fetch so consumers see a definite "still resolving" beat instead
     // of the previous run's verdict.
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- synchronous send-gate reset while loading models
     setModelReady(false);
 
     // Fetch models filtered by the **current** session runtime param —
@@ -1418,8 +1422,16 @@ function NewChatPageInner() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ mode: 'checkin' }),
           })
-            .then(r => r.json())
-            .then(data => router.push(`/chat/${data.session.id}`))
+            .then(async r => {
+              const data = await r.json().catch(() => ({}));
+              if (r.ok && data?.session?.id) {
+                router.push(`/chat/${data.session.id}`);
+              } else if (data?.code === 'NO_CODEPILOT_PROVIDER') {
+                const { showToast } = await import('@/hooks/useToast');
+                showToast({ type: 'error', message: t('assistant.runtimeNoProviderToast') });
+                router.push('/settings/providers');
+              }
+            })
             .catch(() => {});
         } else if (assistantWorkspacePath) {
           setShowWizard(true);

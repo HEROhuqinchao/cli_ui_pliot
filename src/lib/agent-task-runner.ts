@@ -49,7 +49,13 @@ import type { ScheduledTask, TaskRunStatus } from '@/types';
 import { normalizePermissionProfile } from '@/lib/permission/profile';
 import { classifyHeartbeatOutcome, isHeartbeatContentEmpty } from '@/lib/heartbeat';
 import { isRuntimeId } from '@/lib/runtime/runtime-id';
-import { resolveAutomaticSessionRoute } from '@/lib/runtime/automatic-session-route';
+import { assertRuntimeCallSceneAllowed } from '@/lib/runtime/runtime-catalog';
+import {
+  inspectAssistantRuntimeRoute,
+  isHarnessOnlyProviderId,
+  resolveAutomaticSessionRoute,
+} from '@/lib/runtime/automatic-session-route';
+import { bindAssistantMemory } from '@/lib/memory-binding';
 
 export interface AgentTaskRunResult {
   status: TaskRunStatus;
@@ -109,6 +115,7 @@ export async function ensureTaskBoundSession(task: ScheduledTask): Promise<strin
     if (existing && existing.source === 'task'
       && existing.runtime_binding_state === 'bound'
       && isRuntimeId(existing.runtime_pin)) {
+      assertRuntimeCallSceneAllowed(existing.runtime_pin, 'scheduled_task');
       return existing.id;
     }
     // Otherwise fall through — even if `existing` is defined but
@@ -165,6 +172,11 @@ export async function ensureTaskBoundSession(task: ScheduledTask): Promise<strin
     throw new Error('Scheduled task requires a bound origin session with a complete route.');
   }
 
+  // U7 / pre-Phase 7 gate: check runtime's declared `allowedCallScenes` before
+  // creating a task-bound session so Antigravity chats cannot spawn scheduled
+  // task sessions before Phase 7 lands.
+  assertRuntimeCallSceneAllowed(originSession.runtime_pin, 'scheduled_task');
+
   const newSession = createSession(
     `[Task] ${task.name}`,
     inheritedModel,
@@ -218,23 +230,21 @@ async function resolveBuddySessionId(): Promise<string | undefined> {
   const { getSetting, getLatestSessionByWorkingDirectory, createSession } = await import('@/lib/db');
   const workspacePath = getSetting('assistant_workspace_path');
   if (!workspacePath) return undefined;
-  // Codex review fix — restrict the lookup to `source='user'`. Without
-  // this filter, a separate `ai_task` whose `working_directory` happens
-  // to point at the assistant workspace would have created a hidden
-  // `source='task'` execution session that sorts as the "latest" by
-  // updated_at; heartbeat speak-up would then write into that hidden
-  // session instead of a user-visible buddy chat.
+  // Only reuse a bound CodePilot Runtime user session for assistant heartbeat.
+  // Legacy Claude Code / Codex sessions stay untouched for reading; heartbeat
+  // creates a fresh CodePilot Runtime session instead of mutating them.
   const existing = getLatestSessionByWorkingDirectory(workspacePath, {
     includeSources: ['user'],
+    runtimePins: ['codepilot_runtime'],
+    boundOnly: true,
   });
-  if (existing) {
-    if (existing.runtime_binding_state === 'bound'
-      && isRuntimeId(existing.runtime_pin)
-      && existing.provider_id
-      && existing.model) {
-      return existing.id;
-    }
-    throw new Error('Assistant heartbeat session needs Runtime recovery before background execution.');
+  if (existing
+    && existing.runtime_binding_state === 'bound'
+    && existing.runtime_pin === 'codepilot_runtime'
+    && existing.provider_id
+    && !isHarnessOnlyProviderId(existing.provider_id)
+    && existing.model) {
+    return existing.id;
   }
   // Lazy create. Source='user' so the session appears in the main
   // chat list — heartbeat speak-up is part of the assistant
@@ -256,11 +266,14 @@ async function resolveBuddySessionId(): Promise<string | undefined> {
     // Renaming it from the user's first reply would lose that.
     'system',
     {
-      runtimeId: route.runtimeId,
+      runtimeId: 'codepilot_runtime',
       state: 'bound',
       source: 'assistant_session_create',
     },
   );
+  try {
+    bindAssistantMemory(fresh.id);
+  } catch { /* best effort — session still carries assistant_session_create origin */ }
   return fresh.id;
 }
 
@@ -357,6 +370,28 @@ export async function runScheduledAgentTask(
           duration_ms: Date.now() - startedAt,
         });
         return { runId, status: 'skipped_empty', result: 'HEARTBEAT.md is empty' };
+      }
+
+      // Pre-session / pre-provider runtime readiness gate (same level as
+      // invariant 11): 0 session writes, 0 provider calls, 0 notifications.
+      const assistantRuntime = inspectAssistantRuntimeRoute(desired.desired.workspacePath);
+      if (assistantRuntime.status === 'no_provider') {
+        const reason = 'No CodePilot Runtime provider configured for assistant heartbeat.';
+        updateTaskRunLog(runId, {
+          status: 'skipped_no_provider',
+          result: reason,
+          duration_ms: Date.now() - startedAt,
+        });
+        return { runId, status: 'skipped_no_provider', result: reason };
+      }
+      if (assistantRuntime.status === 'interactive_only') {
+        const reason = `Provider "${assistantRuntime.providerName || assistantRuntime.providerId}" is interactive-only and cannot be used for assistant heartbeat.`;
+        updateTaskRunLog(runId, {
+          status: 'skipped_provider_policy',
+          result: reason,
+          duration_ms: Date.now() - startedAt,
+        });
+        return { runId, status: 'skipped_provider_policy', result: reason };
       }
     }
 

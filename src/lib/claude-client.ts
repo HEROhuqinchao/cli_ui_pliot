@@ -1,4 +1,8 @@
 import { getSessionMemoryWorkspace, canWriteSessionMemory } from '@/lib/memory-binding';
+import {
+  assertRuntimeCallSceneAllowed,
+  driverIdToRegisteredRuntimeId,
+} from './runtime/runtime-catalog';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type {
   SDKAssistantMessage,
@@ -645,6 +649,20 @@ export function streamClaude(options: ClaudeStreamOptions): ReadableStream<strin
   // path will surface a clean "Codex not available" error instead
   // of falling through to ClaudeCode SDK with an unknown model.
   const isCodexAccountProvider = effectiveProvider === 'codex_account';
+  const isAntigravityAccountProvider = effectiveProvider === 'antigravity_account';
+
+  // Antigravity Runtime (Policy U1): `antigravity_account` runs ONLY on
+  // `antigravity_runtime`, and `antigravity_runtime` runs ONLY
+  // `antigravity_account`. Never fall back to Claude Code SDK / Native / Codex,
+  // and never hijack an explicit non-Antigravity provider merely because the
+  // global `agent_runtime` default is `antigravity_runtime`.
+  const antigravityIntended =
+    options.sessionRuntimePin === 'antigravity_runtime'
+    || (
+      !options.sessionRuntimePin
+      && (!effectiveProvider || isAntigravityAccountProvider)
+      && getSetting('agent_runtime') === 'antigravity_runtime'
+    );
 
   // Phase 5b smoke follow-up (2026-05-15) — resolve the effective
   // Codex Runtime intent BEFORE the provider-shape branches so a
@@ -656,7 +674,19 @@ export function streamClaude(options: ClaudeStreamOptions): ReadableStream<strin
     options.sessionRuntimePin === 'codex_runtime' ||
     (!options.sessionRuntimePin && getSetting('agent_runtime') === 'codex_runtime');
 
-  if (isCodexAccountProvider) {
+  if (isAntigravityAccountProvider || antigravityIntended) {
+    const agyRt = getRuntime('antigravity_runtime');
+    if (agyRt?.isAvailable()) {
+      runtime = agyRt;
+    } else {
+      // D6: global default Antigravity or explicit session pin / account
+      // MUST fail closed when `agy` is unavailable — never fall back.
+      throw new Error(
+        'Antigravity Runtime is selected, but the `agy` CLI is not installed or unavailable — '
+        + 'install and sign in to `agy` in your terminal, or switch to another runtime.',
+      );
+    }
+  } else if (isCodexAccountProvider) {
     const codexRt = getRuntime('codex_runtime');
     if (codexRt?.isAvailable()) {
       runtime = codexRt;
@@ -743,8 +773,17 @@ export function streamClaude(options: ClaudeStreamOptions): ReadableStream<strin
           ? 'native'
           : options.sessionRuntimePin === 'codex_runtime'
             ? 'codex_runtime'
-            : undefined;
+            : options.sessionRuntimePin === 'antigravity_runtime'
+              ? 'antigravity_runtime'
+              : undefined;
     runtime = resolveRuntime(pinAsAgentRuntime, effectiveProvider || undefined);
+  }
+
+  if (options.sessionRuntimePin === 'antigravity_runtime' && runtime.id !== 'antigravity_runtime') {
+    throw new Error(
+      `Session is pinned to antigravity_runtime but resolver returned "${runtime.id}". `
+      + 'Antigravity Runtime is not registered or not available — install `agy` and retry.',
+    );
   }
 
   // Phase 5 review round 5 (2026-05-13) — guardrail: when the session
@@ -759,6 +798,14 @@ export function streamClaude(options: ClaudeStreamOptions): ReadableStream<strin
         'Codex Runtime is not registered or not available — install codex CLI ' +
         '(or set CODEX_BIN) and retry.',
     );
+  }
+
+  // U7: uniform runtime-level callScene gate — checked right after runtime
+  // selection so every caller (chat, IM bridge, scheduled task, assistant,
+  // future entrypoints) is enforced in one place without falling back.
+  const resolvedRegisteredRuntimeId = driverIdToRegisteredRuntimeId(runtime.id);
+  if (resolvedRegisteredRuntimeId) {
+    assertRuntimeCallSceneAllowed(resolvedRegisteredRuntimeId, options.callScene);
   }
 
   // Phase 5e round 8 (2026-05-18) — symmetric guardrail for claude_code
@@ -810,7 +857,9 @@ export function streamClaude(options: ClaudeStreamOptions): ReadableStream<strin
         ? 'codepilot_runtime'
         : runtime.id === 'codex_runtime'
           ? 'codex_runtime'
-          : 'claude_code';
+          : runtime.id === 'antigravity_runtime'
+            ? 'antigravity_runtime'
+            : 'claude_code';
     console.warn(
       `[streamClaude] Session ${options.sessionId} requested auto_review but runtime `
         + `"${runtime.id}" cannot honour it — degraded to "${effectivePermissionMode}" (fail-closed)`,
@@ -827,6 +876,32 @@ export function streamClaude(options: ClaudeStreamOptions): ReadableStream<strin
       toolName: '*',
       reason: 'auto_review_unsupported_runtime',
     }));
+  }
+
+  if (runtime.id === 'antigravity_runtime') {
+    // Compliance boundary: NEVER pass systemPrompt, CodePilot MCP servers,
+    // or CodePilot DB conversationHistory to Antigravity Runtime.
+    return runtime.stream({
+      prompt: options.prompt,
+      callScene: options.callScene,
+      sessionId: options.sessionId,
+      model: options.model,
+      workingDirectory: options.workingDirectory,
+      abortController: options.abortController,
+      autoTrigger: options.autoTrigger,
+      providerId: options.providerId,
+      sessionProviderId: options.sessionProviderId,
+      effort: options.effort,
+      permissionMode: effectivePermissionMode,
+      bypassPermissions: options.bypassPermissions,
+      onRuntimeStatusChange: options.onRuntimeStatusChange,
+      runtimeOptions: {
+        files: options.files,
+        mode: options.mode,
+        permissionProfile: options.permissionProfile,
+        lockId: options.lockId,
+      },
+    });
   }
 
   return runtime.stream({
@@ -1274,6 +1349,37 @@ export function streamClaudeSdk(options: ClaudeStreamOptions): ReadableStream<st
             queryOptions.mcpServers = {
               ...sdkProjectMcps,
               ...(queryOptions.mcpServers || {}),
+            };
+          }
+        }
+
+        // Enforce CodePilot MCP disable toggles in Claude Code SDK sessions via
+        // `settings.deniedMcpServers` / `disabledMcpjsonServers` (flag settings
+        // layer) so turning off an MCP server in the UI genuinely stops Claude
+        // Code from loading it without deleting or rewriting user config files.
+        if (!isHeartbeatMode) {
+          const { loadDisabledMcpServerNames } = await import('@/lib/mcp-loader');
+          const disabledMcps = loadDisabledMcpServerNames(resolvedWorkingDirectory.path);
+          if (disabledMcps.length > 0) {
+            const existingSettings =
+              typeof queryOptions.settings === 'object' && queryOptions.settings !== null
+                ? queryOptions.settings
+                : {};
+            const existingDenied = Array.isArray(existingSettings.deniedMcpServers)
+              ? existingSettings.deniedMcpServers
+              : [];
+            const existingDisabledProject = Array.isArray(existingSettings.disabledMcpjsonServers)
+              ? existingSettings.disabledMcpjsonServers
+              : [];
+            queryOptions.settings = {
+              ...existingSettings,
+              deniedMcpServers: [
+                ...existingDenied,
+                ...disabledMcps.map((serverName) => ({ serverName })),
+              ],
+              disabledMcpjsonServers: Array.from(
+                new Set([...existingDisabledProject, ...disabledMcps]),
+              ),
             };
           }
         }
@@ -2492,6 +2598,30 @@ export function streamClaudeSdk(options: ClaudeStreamOptions): ReadableStream<st
                   // session that had plugins doesn't leak into a session without plugins.
                   // capProviderId is defined at line 786 in the same scope.
                   setCachedPlugins(capProviderId, Array.isArray(initMsg.plugins) ? initMsg.plugins : []);
+
+                  // Record actual mounted extensions reported by SDK init for this turn.
+                  if (sessionId) {
+                    try {
+                      const { recordClaudeTurnMounts } = await import('./extension-injection-matrix');
+                      const rawMcpList = Array.isArray(initMsg.mcp_servers)
+                        ? (initMsg.mcp_servers as Array<{ name?: string; status?: string; tools?: Array<{ name: string }> }>)
+                        : [];
+                      const sdkSkillList = Array.isArray(initMsg.skills)
+                        ? initMsg.skills.map((s) => (typeof s === 'string' ? s : (s as { name?: string })?.name || '')).filter(Boolean)
+                        : (Array.isArray(initMsg.slash_commands)
+                            ? initMsg.slash_commands.map((c) => String(c || '')).filter(Boolean)
+                            : []);
+                      recordClaudeTurnMounts(sessionId, {
+                        workingDirectory: resolvedWorkingDirectory.path,
+                        sdkMcpServers: rawMcpList
+                          .filter((m): m is { name: string; status?: string; tools?: Array<{ name: string }> } => typeof m?.name === 'string'),
+                        builtinMcpNames: Object.keys(queryOptions.mcpServers ?? {}),
+                        sdkSkills: sdkSkillList,
+                      });
+                    } catch {
+                      // Best-effort observability — never block turn execution
+                    }
+                  }
                 } else if (sysMsg.subtype === 'status') {
                   // SDK sends status messages when permission mode changes (e.g. ExitPlanMode)
                   const statusMsg = sysMsg as SDKSystemMessage & { permissionMode?: string };

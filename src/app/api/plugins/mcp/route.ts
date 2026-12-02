@@ -2,7 +2,15 @@ import { NextRequest, NextResponse } from 'next/server';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
-import { invalidateMcpCache } from '@/lib/mcp-loader';
+import { invalidateMcpCache, loadAllMcpServers, loadDisabledMcpServerNames, loadProjectMcpServers } from '@/lib/mcp-loader';
+import { disconnectServer, getMcpConnectionMetrics } from '@/lib/mcp-connection-manager';
+import { getRecentExtensionInvocations } from '@/lib/extension-state';
+import {
+  deriveBuiltinMcpMatrix,
+  deriveUserMcpMatrix,
+  type RuntimeInjectionMatrix,
+} from '@/lib/extension-injection-matrix';
+import { BUILTIN_MCP_CATALOG } from '@/lib/builtin-mcp-catalog';
 import type {
   MCPServerConfig,
   MCPConfigResponse,
@@ -74,7 +82,40 @@ export async function GET(): Promise<NextResponse<MCPConfigResponse | ErrorRespo
       }
     }
 
-    return NextResponse.json({ mcpServers });
+    const nativeActiveNames = new Set(Object.keys(loadAllMcpServers() ?? {}));
+    const claudeActiveNames = new Set([
+      ...nativeActiveNames,
+      ...Object.keys(loadProjectMcpServers(process.cwd()) ?? {}),
+    ]);
+    const disabledNames = new Set(loadDisabledMcpServerNames(process.cwd()));
+    const matrices: Record<string, RuntimeInjectionMatrix> = {};
+    for (const [name, server] of Object.entries(mcpServers)) {
+      matrices[name] = deriveUserMcpMatrix({
+        name,
+        enabled: server.enabled !== false,
+        source: server._source,
+        nativeActiveServerNames: nativeActiveNames,
+        claudeActiveServerNames: claudeActiveNames,
+        disabledServerNames: disabledNames,
+      });
+    }
+
+    const builtinMatrices: Record<string, RuntimeInjectionMatrix> = {};
+    for (const entry of BUILTIN_MCP_CATALOG) {
+      builtinMatrices[entry.name] = deriveBuiltinMcpMatrix(entry);
+    }
+
+    const nativeMetrics = getMcpConnectionMetrics();
+    const recent = getRecentExtensionInvocations(20);
+
+    return NextResponse.json({
+      mcpServers,
+      matrices,
+      builtinMatrices,
+      nativeMetrics,
+      recentCallsByServer: recent.mcpByServer,
+      recentTurnsSampled: recent.turnsSampled,
+    });
   } catch (error) {
     return NextResponse.json(
       { error: error instanceof Error ? error.message : 'Failed to read MCP config' },
@@ -131,6 +172,17 @@ export async function PUT(
     fs.writeFileSync(userConfigPath, JSON.stringify(userConfig, null, 2), 'utf-8');
 
     invalidateMcpCache();
+
+    // Immediately disconnect any Native Runtime MCP pool server that was just
+    // disabled or removed so toggling off tears down the live connection too.
+    const activeAfterUpdate = new Set(Object.keys(loadAllMcpServers() ?? {}));
+    const pooledNames = Object.keys(getMcpConnectionMetrics());
+    for (const name of pooledNames) {
+      if (!activeAfterUpdate.has(name)) {
+        await disconnectServer(name).catch(() => {});
+      }
+    }
+
     return NextResponse.json({ success: true });
   } catch (error) {
     return NextResponse.json(

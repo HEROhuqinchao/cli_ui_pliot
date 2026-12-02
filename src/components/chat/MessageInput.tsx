@@ -40,6 +40,10 @@ import {
 // choice for any client bundle.
 import type { ChatRuntimeParam } from '@/lib/chat-runtime-shared';
 import type { RuntimeId } from '@/lib/runtime/runtime-id';
+import {
+  getRuntimeNoProjectionReason,
+  runtimeProjectsCodePilotCapabilities,
+} from '@/lib/runtime/runtime-catalog';
 import { useCommandBadge } from '@/hooks/useCommandBadge';
 import { useCliToolsFetch } from '@/hooks/useCliToolsFetch';
 import { useSlashCommands } from '@/hooks/useSlashCommands';
@@ -175,6 +179,8 @@ interface MessageInputProps {
    * provider option; parents use this local signal for the current send/UI. */
   onContext1mEffectiveChange?: (enabled: boolean) => void;
 }
+
+const ANTIGRAVITY_REJECTED_MIME_PREFIXES = ['audio/'] as const;
 
 function joinPath(base: string, rel: string): string {
   const b = base.replace(/[\\/]+$/, '');
@@ -357,6 +363,14 @@ export function MessageInput({
   // --- Extracted hooks ---
   const popover = usePopoverState(modelName);
   const { providerGroups, runtimeApplied, currentProviderIdValue, modelOptions, currentModelOption, globalDefaultModel, globalDefaultProvider, fetchState } = useProviderModels(providerId, modelName, runtime);
+  const effectiveRuntimeId: RuntimeId | undefined =
+    !runtime || runtime === 'auto' ? runtimeApplied : runtime;
+  const projectsCodePilotCapabilities = effectiveRuntimeId
+    ? runtimeProjectsCodePilotCapabilities(effectiveRuntimeId)
+    : true;
+  const noProjectionReason = effectiveRuntimeId
+    ? getRuntimeNoProjectionReason(effectiveRuntimeId)
+    : undefined;
   // P0.4 — only show "正在准备运行环境…" during the genuine first load, not
   // on a background refetch when a sendable model is already resolved.
   const isProviderLoading = isComposerProviderLoading(fetchState, !!currentModelOption);
@@ -479,6 +493,7 @@ export function MessageInput({
       ensureMentionOrder(mention.path);
     },
     isStreaming: !!isStreaming,
+    disableSlashPopover: !projectsCodePilotCapabilities,
   });
 
   // Assistant trigger on first focus
@@ -763,7 +778,9 @@ export function MessageInput({
     if (disabled) abortComposerSubmit('composer-disabled');
 
     // Check if it's a direct slash command typed in the input.
-    if (!hasFiles) {
+    // On non-projecting runtimes (e.g. Antigravity), let leading `/...` text
+    // pass through verbatim so the harness's own slash commands still work.
+    if (!hasFiles && projectsCodePilotCapabilities) {
       const slashResult = resolveDirectSlash(finalContent);
       if (slashResult.action === 'immediate_command' || slashResult.action === 'set_badge' || slashResult.action === 'unknown_slash_badge') {
         // Slash commands must NOT execute or queue during streaming —
@@ -825,7 +842,7 @@ export function MessageInput({
     // Note: nothing to clear post-await — text, dirs, and cliBadge were all
     // cleared optimistically above, and we must NOT re-clear (the user may have
     // typed the next message while the turn streamed, and that must survive).
-  }, [inputValue, mentionNodeTypes, directoryRefs, onSend, onCommand, disabled, isStreaming, popover, badges, cliBadge, addBadgeWithOrder, clearBadgesWithOrder, setCliBadge, setInputValue, fetchDirectorySummary, fetchMentionFileAttachment, blockingReasonIds]);
+  }, [inputValue, mentionNodeTypes, directoryRefs, onSend, onCommand, disabled, isStreaming, popover, badges, cliBadge, addBadgeWithOrder, clearBadgesWithOrder, setCliBadge, setInputValue, fetchDirectorySummary, fetchMentionFileAttachment, blockingReasonIds, projectsCodePilotCapabilities]);
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1239,6 +1256,11 @@ export function MessageInput({
           <PromptInput
             onSubmit={handleSubmit}
             accept=""
+            rejectMimePrefixes={
+              effectiveRuntimeId === 'antigravity_runtime'
+                ? ANTIGRAVITY_REJECTED_MIME_PREFIXES
+                : undefined
+            }
             multiple
             onDirectoriesDropped={handleDirectoriesDropped}
             className="[&_[data-slot=input-group]]:shadow-[var(--shadow-diffuse)]"
@@ -1301,14 +1323,53 @@ export function MessageInput({
                     <PromptInputActionAddAttachments
                       label={t('messageInput.actionAddContext' as TranslationKey)}
                     />
-                    <PromptInputActionMenuItem onSelect={() => slashCommands.handleInsertSlash()}>
+                    <PromptInputActionMenuItem
+                      disabled={!projectsCodePilotCapabilities}
+                      onSelect={() => {
+                        if (!projectsCodePilotCapabilities) return;
+                        slashCommands.handleInsertSlash();
+                      }}
+                    >
                       <CodePilotIcon name="code" size="md" className="mr-2" aria-hidden />
-                      {t('messageInput.actionInsertCommand' as TranslationKey)}
+                      <span className="flex-1">
+                        {t('messageInput.actionInsertCommand' as TranslationKey)}
+                      </span>
+                      {!projectsCodePilotCapabilities && (
+                        <span className="ml-2 text-[10px] text-muted-foreground">
+                          {t('composer.noProjectionUnsupportedBadge' as TranslationKey)}
+                        </span>
+                      )}
                     </PromptInputActionMenuItem>
-                    <PromptInputActionMenuItem onSelect={() => { void cliToolsFetch.handleOpenCliPopover(); }}>
+                    <PromptInputActionMenuItem
+                      disabled={!projectsCodePilotCapabilities}
+                      onSelect={() => {
+                        if (!projectsCodePilotCapabilities) return;
+                        void cliToolsFetch.handleOpenCliPopover();
+                      }}
+                    >
                       <CodePilotIcon name="cli" size="md" className="mr-2" aria-hidden />
-                      {t('messageInput.actionCallCli' as TranslationKey)}
+                      <span className="flex-1">
+                        {t('messageInput.actionCallCli' as TranslationKey)}
+                      </span>
+                      {!projectsCodePilotCapabilities && (
+                        <span className="ml-2 text-[10px] text-muted-foreground">
+                          {t('composer.noProjectionUnsupportedBadge' as TranslationKey)}
+                        </span>
+                      )}
                     </PromptInputActionMenuItem>
+                    {!projectsCodePilotCapabilities && noProjectionReason && (
+                      <div
+                        className="mt-1 max-w-[260px] border-t border-border/60 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground"
+                        data-testid="composer-no-projection-note"
+                      >
+                        <div className="font-medium text-foreground/85">
+                          {t('composer.noProjectionTitle' as TranslationKey)}
+                        </div>
+                        <p className="mt-0.5">
+                          {locale === 'zh' ? noProjectionReason.zh : noProjectionReason.en}
+                        </p>
+                      </div>
+                    )}
                   </PromptInputActionMenuContent>
                 </PromptInputActionMenu>
 
@@ -1322,6 +1383,8 @@ export function MessageInput({
                   globalDefaultModel={globalDefaultModel}
                   globalDefaultProvider={globalDefaultProvider}
                   runtimeApplied={runtime === 'auto' ? runtimeApplied : runtime}
+                  allowedRuntimes={isAssistantProject ? ['codepilot_runtime'] : undefined}
+                  excludeHarnessProviders={isAssistantProject}
                   onRuntimeChange={onRuntimeChange}
                   runtimeChangeDisabled={isStreaming || runtimeChangeDisabled}
                   isLoading={isProviderLoading}

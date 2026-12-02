@@ -27,10 +27,12 @@
 import { RUNTIME_IDS, type RuntimeId } from '@/lib/runtime/runtime-id';
 import {
   getRuntimeDisplayName,
-  requireRuntimeRegistration,
+  getRuntimeNoProjectionReason,
+  runtimeProjectsCodePilotCapabilities,
 } from '@/lib/runtime/runtime-catalog';
 import {
   HARNESS_CAPABILITIES,
+  getCapabilityExposure,
   type CapabilityContract,
 } from './capability-contract';
 import {
@@ -105,12 +107,6 @@ export interface CapabilityMatrixCell {
 
 const ALL_RUNTIMES: readonly RuntimeId[] = RUNTIME_IDS;
 
-function exposureKey(
-  runtimeId: RuntimeId,
-): 'claudecode_sdk' | 'native' | 'codex_proxy' {
-  return requireRuntimeRegistration(runtimeId).exposureKey;
-}
-
 function runtimeDisplayName(runtimeId: RuntimeId): string {
   return getRuntimeDisplayName(runtimeId, 'en');
 }
@@ -132,7 +128,7 @@ function runtimeDisplayName(runtimeId: RuntimeId): string {
 function executableRuntimes(cap: CapabilityContract): readonly RuntimeId[] {
   const out: RuntimeId[] = [];
   for (const r of ALL_RUNTIMES) {
-    if (cap.exposure[exposureKey(r)].kind !== 'unsupported') out.push(r);
+    if (getCapabilityExposure(cap, r).kind !== 'unsupported') out.push(r);
   }
   return out;
 }
@@ -213,7 +209,23 @@ function deriveCell(
   runtimeId: RuntimeId,
   cap: CapabilityContract,
 ): CapabilityMatrixCell {
-  const exposure = cap.exposure[exposureKey(runtimeId)];
+  const exposure = getCapabilityExposure(cap, runtimeId);
+
+  if (!runtimeProjectsCodePilotCapabilities(runtimeId)) {
+    const suggested = firstExecutableRuntime(cap);
+    const reason = getRuntimeNoProjectionReason(runtimeId);
+    return {
+      runtimeId,
+      capabilityId: cap.id,
+      displayName: cap.displayName,
+      status: 'unavailable',
+      statusLine:
+        reason?.zh
+        ?? `${runtimeDisplayName(runtimeId)} 不注入 CodePilot 内置能力。`,
+      toolNames: [],
+      ...(suggested ? { suggestedRuntime: suggested } : {}),
+    };
+  }
 
   if (exposure.kind === 'unsupported') {
     const suggested = firstExecutableRuntime(cap);

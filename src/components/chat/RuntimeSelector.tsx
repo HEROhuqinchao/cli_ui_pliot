@@ -1,5 +1,6 @@
 'use client';
 
+import { useState } from 'react';
 import { cn } from '@/lib/utils';
 import { useTranslation } from '@/hooks/useTranslation';
 import type { TranslationKey } from '@/i18n';
@@ -13,13 +14,20 @@ import {
 import { CaretDown } from '@/components/ui/icon';
 import Anthropic from '@lobehub/icons/es/Anthropic';
 import OpenAI from '@lobehub/icons/es/OpenAI';
+import Antigravity from '@lobehub/icons/es/Antigravity';
 import { MonolithIcon } from '@/components/brand/MonolithIcon';
 import type { ChatRuntime } from '@/lib/chat-runtime-shared';
 import { RUNTIME_IDS, type RuntimeId } from '@/lib/runtime/runtime-id';
 import {
+  getPickerVisibleRuntimeIds,
   requireRuntimeRegistration,
   type RuntimeBrandIcon,
 } from '@/lib/runtime/runtime-catalog';
+import {
+  AntigravityFirstUseDialog,
+  hasAcknowledgedAntigravityNotice,
+} from '@/components/antigravity/AntigravityFirstUseDialog';
+import { useAntigravityPlatform } from '@/hooks/useAntigravityPlatform';
 
 /**
  * Per-runtime i18n label keys. Single source of truth — adding a new
@@ -60,6 +68,7 @@ export function RuntimeIcon({ runtime, size, className }: { runtime: RuntimeId; 
   const icon: RuntimeBrandIcon = requireRuntimeRegistration(runtime).icon;
   if (icon === 'anthropic') return <Anthropic size={size} className={className} />;
   if (icon === 'openai') return <OpenAI size={size} className={className} />;
+  if (icon === 'antigravity') return <Antigravity size={size} className={className} />;
   return <MonolithIcon size={size} className={className} />;
 }
 
@@ -95,6 +104,11 @@ export function RuntimeSelector({
   disabled,
 }: RuntimeSelectorProps) {
   const { t } = useTranslation();
+  const [pendingNoticeRuntime, setPendingNoticeRuntime] = useState<ChatRuntime | null>(null);
+  const visibleRuntimeIds = getPickerVisibleRuntimeIds();
+  const { isBetaPlatform: antigravityBetaPlatform } = useAntigravityPlatform(
+    visibleRuntimeIds.includes('antigravity_runtime'),
+  );
 
   // The label always reflects what would actually run. We previously
   // appended a "本会话已切换" sub-badge whenever `runtimePin` was non-
@@ -108,47 +122,81 @@ export function RuntimeSelector({
       : effectiveRuntime;
   const label = t(runtimeTranslationKeys(activeRuntime).label);
 
+  const handleSelectRuntime = (id: ChatRuntime) => {
+    if (
+      id === 'antigravity_runtime'
+      && activeRuntime !== 'antigravity_runtime'
+      && !hasAcknowledgedAntigravityNotice()
+    ) {
+      setPendingNoticeRuntime(id);
+      return;
+    }
+    onRuntimePinChange(id);
+  };
+
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          variant="ghost"
-          size="xs"
-          disabled={disabled}
-          data-runtime-selector
-          aria-label={t('runtimeSelector.triggerAria' as TranslationKey)}
-          className={cn(
-            'h-7 rounded-md text-xs font-normal text-muted-foreground',
-          )}
-        >
-          <RuntimeIcon runtime={activeRuntime} size={12} />
-          <span>{label}</span>
-          <CaretDown size={10} className="opacity-60" />
-        </Button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="min-w-[260px]">
-        {RUNTIME_IDS.map((id) => (
-          <DropdownMenuItem
-            key={id}
-            onClick={() => onRuntimePinChange(id)}
-            className="items-start py-2"
+    <>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="ghost"
+            size="xs"
+            disabled={disabled}
+            data-runtime-selector
+            aria-label={t('runtimeSelector.triggerAria' as TranslationKey)}
+            className={cn(
+              'h-7 rounded-md text-xs font-normal text-muted-foreground',
+            )}
           >
-            <RuntimeIcon runtime={id} size={14} className="mt-0.5" />
-            <div className="flex flex-col items-start gap-0.5 flex-1 min-w-0">
-              <span>{t(runtimeTranslationKeys(id).label)}</span>
-              {/* Round 16: trimmed to one line. The description was
-                  wrapping over 2-3 lines in zh and made the runtime
-                  picker feel like a settings page. Active-state
-                  checkmark removed — DropdownMenuItem already shows
-                  the active row via its own bg highlight, the
-                  redundant ✓ added visual noise. */}
-              <span className="text-[11px] text-muted-foreground leading-tight line-clamp-1 max-w-[200px]">
-                {t(runtimeTranslationKeys(id).desc)}
-              </span>
-            </div>
-          </DropdownMenuItem>
-        ))}
-      </DropdownMenuContent>
-    </DropdownMenu>
+            <RuntimeIcon runtime={activeRuntime} size={12} />
+            <span>{label}</span>
+            <CaretDown size={10} className="opacity-60" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="min-w-[260px]">
+          {visibleRuntimeIds.map((id) => (
+            <DropdownMenuItem
+              key={id}
+              onClick={() => handleSelectRuntime(id)}
+              className="items-start py-2"
+            >
+              <RuntimeIcon runtime={id} size={14} className="mt-0.5" />
+              <div className="flex flex-col items-start gap-0.5 flex-1 min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span>{t(runtimeTranslationKeys(id).label)}</span>
+                  {id === 'antigravity_runtime' && antigravityBetaPlatform && (
+                    <span
+                      data-testid="antigravity-platform-beta-badge"
+                      title={t('antigravityPlatform.betaNotice' as TranslationKey)}
+                      className="inline-flex items-center rounded-full bg-status-warning-muted px-1.5 py-0.5 text-[10px] font-medium text-status-warning-foreground"
+                    >
+                      {t('antigravityPlatform.betaShort' as TranslationKey)}
+                    </span>
+                  )}
+                </div>
+                {/* Round 16: trimmed to one line. The description was
+                    wrapping over 2-3 lines in zh and made the runtime
+                    picker feel like a settings page. Active-state
+                    checkmark removed — DropdownMenuItem already shows
+                    the active row via its own bg highlight, the
+                    redundant ✓ added visual noise. */}
+                <span className="text-[11px] text-muted-foreground leading-tight line-clamp-1 max-w-[200px]">
+                  {t(runtimeTranslationKeys(id).desc)}
+                </span>
+              </div>
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <AntigravityFirstUseDialog
+        open={pendingNoticeRuntime !== null}
+        onCancel={() => setPendingNoticeRuntime(null)}
+        onConfirm={() => {
+          const target = pendingNoticeRuntime;
+          setPendingNoticeRuntime(null);
+          if (target) onRuntimePinChange(target);
+        }}
+      />
+    </>
   );
 }

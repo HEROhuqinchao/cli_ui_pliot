@@ -85,7 +85,7 @@ const RUNTIME_OWNER_LOCK_PATH = `${DB_PATH}.runtime-owner.lock`;
 // replacing this module. Keep a code-owned revision beside that handle so a
 // newly loaded migration still runs without requiring the user to restart the
 // desktop client. Bump this value whenever initDb/migrateDb gains a migration.
-const DATABASE_SCHEMA_REVISION = '2026-09-21-assistant-memory-bindings-v1';
+const DATABASE_SCHEMA_REVISION = '2026-12-02-antigravity-session-id-v1';
 const LEGACY_NOTIFICATION_BACKLOG_MARKER = 'notification_delivery_legacy_backlog_v1';
 const LEGACY_NOTIFICATION_BACKLOG_MAX_AGE_MS = 60 * 60 * 1000;
 
@@ -278,6 +278,7 @@ function initDb(db: Database.Database): void {
       system_prompt TEXT NOT NULL DEFAULT '',
       working_directory TEXT NOT NULL DEFAULT '',
       sdk_session_id TEXT NOT NULL DEFAULT '',
+      antigravity_session_id TEXT NOT NULL DEFAULT '',
       runtime_pin TEXT NOT NULL DEFAULT '',
       runtime_binding_state TEXT NOT NULL DEFAULT 'unbound',
       runtime_bound_at TEXT,
@@ -614,7 +615,7 @@ function safeAddColumn(db: Database.Database, sql: string): void {
 
 function migrateRuntimeBindingRows(db: Database.Database): void {
   const rows = db.prepare(`
-    SELECT id, runtime_pin, sdk_session_id, codex_thread_id,
+    SELECT id, runtime_pin, sdk_session_id, codex_thread_id, antigravity_session_id,
            runtime_binding_state, runtime_binding_source
     FROM chat_sessions
     WHERE runtime_binding_state = 'unbound'
@@ -624,6 +625,7 @@ function migrateRuntimeBindingRows(db: Database.Database): void {
     runtime_pin: string;
     sdk_session_id: string;
     codex_thread_id: string;
+    antigravity_session_id: string;
     runtime_binding_state: RuntimeBindingState;
     runtime_binding_source: RuntimeBindingSource | null;
   }>;
@@ -659,6 +661,7 @@ function migrateRuntimeBindingRows(db: Database.Database): void {
         runtimePin: row.runtime_pin,
         sdkSessionId: row.sdk_session_id,
         codexThreadId: row.codex_thread_id,
+        antigravitySessionId: row.antigravity_session_id,
         hasRealExecutionMessage,
       });
       if (decision.state === 'unbound') continue;
@@ -760,7 +763,14 @@ function migrateDb(db: Database.Database): void {
   if (!colNames.includes('codex_thread_mcp_fingerprint')) {
     safeAddColumn(db, "ALTER TABLE chat_sessions ADD COLUMN codex_thread_mcp_fingerprint TEXT NOT NULL DEFAULT ''");
   }
-  // Runtime ownership migration must run only after both native Runtime refs
+  // Antigravity Runtime Phase 4 — persist ACP `sessionId` immediately after
+  // `session/new` so process idle-recycle, crash, or app restart can resume
+  // via `session/resume`. Accessed strictly through
+  // `src/lib/runtime/session-store.ts`.
+  if (!colNames.includes('antigravity_session_id')) {
+    safeAddColumn(db, "ALTER TABLE chat_sessions ADD COLUMN antigravity_session_id TEXT NOT NULL DEFAULT ''");
+  }
+  // Runtime ownership migration must run only after all native Runtime refs
   // and every binding column exist. It is conservative and idempotent: rows
   // without proof remain unbound; ambiguous started rows fail closed.
   migrateRuntimeBindingRows(db);
@@ -2517,21 +2527,36 @@ export function createSessionHandoff(input: {
  */
 export function getLatestSessionByWorkingDirectory(
   workingDirectory: string,
-  opts?: { includeSources?: ReadonlyArray<'user' | 'task'> },
+  opts?: {
+    includeSources?: ReadonlyArray<'user' | 'task'>;
+    runtimePins?: ReadonlyArray<string>;
+    boundOnly?: boolean;
+  },
 ): ChatSession | undefined {
   const db = getDb();
+  const clauses: string[] = ['working_directory = ?'];
+  const params: unknown[] = [workingDirectory];
+
   const filter = opts?.includeSources;
   if (filter && filter.length > 0) {
     const placeholders = filter.map(() => '?').join(',');
-    return db
-      .prepare(
-        `SELECT * FROM chat_sessions WHERE working_directory = ? AND source IN (${placeholders}) ORDER BY updated_at DESC LIMIT 1`,
-      )
-      .get(workingDirectory, ...filter) as ChatSession | undefined;
+    clauses.push(`source IN (${placeholders})`);
+    params.push(...filter);
+  }
+  const runtimePins = opts?.runtimePins;
+  if (runtimePins && runtimePins.length > 0) {
+    const placeholders = runtimePins.map(() => '?').join(',');
+    clauses.push(`runtime_pin IN (${placeholders})`);
+    params.push(...runtimePins);
+  }
+  if (opts?.boundOnly) {
+    clauses.push("runtime_binding_state = 'bound'");
   }
   return db
-    .prepare('SELECT * FROM chat_sessions WHERE working_directory = ? ORDER BY updated_at DESC LIMIT 1')
-    .get(workingDirectory) as ChatSession | undefined;
+    .prepare(
+      `SELECT * FROM chat_sessions WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT 1`,
+    )
+    .get(...params) as ChatSession | undefined;
 }
 
 export function deleteSession(id: string): boolean {
@@ -2619,6 +2644,23 @@ export function updateCodexThreadId(
   ).run(codexThreadId, providerId, mcpFingerprint, id);
 }
 
+/**
+ * Antigravity Runtime Phase 4 — ACP `sessionId` persistence.
+ * Mirror of `updateSdkSessionId` / `updateCodexThreadId` for the
+ * `antigravity_session_id` column. Called only from
+ * `src/lib/runtime/session-store.ts`; never touches `route_revision` or other
+ * runtimes' session columns.
+ */
+export function updateAntigravitySessionId(
+  id: string,
+  antigravitySessionId: string,
+): void {
+  const db = getDb();
+  db.prepare(
+    'UPDATE chat_sessions SET antigravity_session_id = ? WHERE id = ?',
+  ).run(antigravitySessionId, id);
+}
+
 export function updateSessionModel(id: string, model: string): void {
   const db = getDb();
   db.prepare('UPDATE chat_sessions SET model = ? WHERE id = ?').run(model, id);
@@ -2687,6 +2729,7 @@ export function updateSessionRouteCas(input: {
       : current.runtime_bound_at ?? null;
     const clearClaude = input.clearRuntimeRefFor === 'claude_code';
     const clearCodex = input.clearRuntimeRefFor === 'codex_runtime';
+    const clearAntigravity = input.clearRuntimeRefFor === 'antigravity_runtime';
     const result = db.prepare(`
       UPDATE chat_sessions
       SET runtime_pin = ?, provider_id = ?, model = ?,
@@ -2695,7 +2738,8 @@ export function updateSessionRouteCas(input: {
           sdk_session_id = CASE WHEN ? THEN '' ELSE sdk_session_id END,
           codex_thread_id = CASE WHEN ? THEN '' ELSE codex_thread_id END,
           codex_thread_provider_id = CASE WHEN ? THEN '' ELSE codex_thread_provider_id END,
-          codex_thread_mcp_fingerprint = CASE WHEN ? THEN '' ELSE codex_thread_mcp_fingerprint END
+          codex_thread_mcp_fingerprint = CASE WHEN ? THEN '' ELSE codex_thread_mcp_fingerprint END,
+          antigravity_session_id = CASE WHEN ? THEN '' ELSE antigravity_session_id END
       WHERE id = ? AND route_revision = ?
     `).run(
       input.route.runtimeId,
@@ -2708,6 +2752,7 @@ export function updateSessionRouteCas(input: {
       clearCodex ? 1 : 0,
       clearCodex ? 1 : 0,
       clearCodex ? 1 : 0,
+      clearAntigravity ? 1 : 0,
       input.sessionId,
       input.expectedRouteRevision,
     );
@@ -5537,10 +5582,34 @@ export function deactivateAllProviders(): void {
 // Token Usage Statistics
 // ==========================================
 
-export function getTokenUsageStats(days: number = 30, now?: Date): {
+export type UsageRuntimeFilter = 'all' | 'claude_code' | 'codepilot_runtime' | 'codex_runtime' | 'unknown';
+
+const USAGE_RUNTIME_EXPR = `
+  COALESCE(
+    CASE
+      WHEN json_extract(m.token_usage, '$.normalized.runtimeId') IN ('claude_code', 'codepilot_runtime', 'codex_runtime')
+      THEN json_extract(m.token_usage, '$.normalized.runtimeId')
+    END,
+    CASE
+      WHEN s.runtime_pin IN ('claude_code', 'codepilot_runtime', 'codex_runtime')
+      THEN s.runtime_pin
+    END,
+    'unknown'
+  )
+`;
+
+export function getTokenUsageStats(
+  days: number = 30,
+  now?: Date,
+  options?: { runtime?: UsageRuntimeFilter },
+): {
   summary: {
     total_input_tokens: number;
     total_output_tokens: number;
+    /** Non-cached input tokens (uses normalized.uncachedInputTokens on v2 turns so Codex cache reads are never double-counted). */
+    total_non_cached_input_tokens: number;
+    /** Non-overlapping total across uncached input + output + cache read + cache write. */
+    total_all_tokens: number;
     total_cost: number | null;
     total_sessions: number;
     usage_turns: number;
@@ -5552,11 +5621,15 @@ export function getTokenUsageStats(days: number = 30, now?: Date): {
     cache_eligible_turns: number;
     cache_rate_complete: boolean;
   };
+  available_runtimes: Array<'claude_code' | 'codepilot_runtime' | 'codex_runtime' | 'unknown'>;
   daily: Array<{
     date: string;
     model: string;
     input_tokens: number;
     output_tokens: number;
+    uncached_input_tokens: number;
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
     cost: number | null;
     cost_legacy: boolean;
     cohort: 'stable_owner' | 'handoff';
@@ -5567,11 +5640,46 @@ export function getTokenUsageStats(days: number = 30, now?: Date): {
   // Window boundary: localDayStartAsUTC computes the UTC equivalent of
   // "local midnight N days ago" using Date methods, which are DST-aware.
   const windowStartUTC = localDayStartAsUTC(days - 1, now);
+  const runtimeFilter = options?.runtime && options.runtime !== 'all' ? options.runtime : null;
+  const runtimeWhere = runtimeFilter ? ` AND ${USAGE_RUNTIME_EXPR} = ?` : '';
+  const queryParams = runtimeFilter ? [windowStartUTC, runtimeFilter] : [windowStartUTC];
+
+  const runtimeRows = db.prepare(`
+    SELECT DISTINCT ${USAGE_RUNTIME_EXPR} AS runtime
+    FROM messages m
+    LEFT JOIN chat_sessions s ON m.session_id = s.id
+    WHERE m.token_usage IS NOT NULL
+      AND json_valid(m.token_usage) = 1
+      AND json_type(m.token_usage, '$.input_tokens') IN ('integer', 'real')
+      AND json_type(m.token_usage, '$.output_tokens') IN ('integer', 'real')
+      AND m.created_at >= ?
+  `).all(windowStartUTC) as Array<{ runtime: 'claude_code' | 'codepilot_runtime' | 'codex_runtime' | 'unknown' }>;
+  const available_runtimes = runtimeRows.map((r) => r.runtime);
 
   const rawSummary = db.prepare(`
     SELECT
       SUM(json_extract(m.token_usage, '$.input_tokens')) AS total_input_tokens,
       SUM(json_extract(m.token_usage, '$.output_tokens')) AS total_output_tokens,
+      SUM(
+        CASE
+          WHEN json_extract(m.token_usage, '$.normalized.schemaVersion') = 2
+            AND json_type(m.token_usage, '$.normalized.uncachedInputTokens') IN ('integer', 'real')
+          THEN json_extract(m.token_usage, '$.normalized.uncachedInputTokens')
+          ELSE json_extract(m.token_usage, '$.input_tokens')
+        END
+      ) AS total_non_cached_input_tokens,
+      SUM(
+        CASE
+          WHEN json_extract(m.token_usage, '$.normalized.schemaVersion') = 2
+            AND json_type(m.token_usage, '$.normalized.uncachedInputTokens') IN ('integer', 'real')
+          THEN json_extract(m.token_usage, '$.normalized.uncachedInputTokens')
+            + COALESCE(json_extract(m.token_usage, '$.normalized.cacheReadInputTokens'), 0)
+            + COALESCE(json_extract(m.token_usage, '$.normalized.cacheWriteInputTokens'), 0)
+            + json_extract(m.token_usage, '$.output_tokens')
+          ELSE json_extract(m.token_usage, '$.input_tokens')
+            + json_extract(m.token_usage, '$.output_tokens')
+        END
+      ) AS total_all_tokens,
       COUNT(DISTINCT m.session_id) AS total_sessions,
       COUNT(*) AS usage_turns,
       SUM(CASE
@@ -5608,14 +5716,17 @@ export function getTokenUsageStats(days: number = 30, now?: Date): {
         AND json_type(m.token_usage, '$.normalized.cacheReadInputTokens') IN ('integer', 'real')
         THEN 1 END) AS cache_eligible_turns
     FROM messages m
+    LEFT JOIN chat_sessions s ON m.session_id = s.id
     WHERE m.token_usage IS NOT NULL
       AND json_valid(m.token_usage) = 1
       AND json_type(m.token_usage, '$.input_tokens') IN ('integer', 'real')
       AND json_type(m.token_usage, '$.output_tokens') IN ('integer', 'real')
-      AND m.created_at >= ?
-  `).get(windowStartUTC) as {
+      AND m.created_at >= ?${runtimeWhere}
+  `).get(...queryParams) as {
     total_input_tokens: number | null;
     total_output_tokens: number | null;
+    total_non_cached_input_tokens: number | null;
+    total_all_tokens: number | null;
     total_sessions: number;
     usage_turns: number;
     known_cost: number | null;
@@ -5629,6 +5740,8 @@ export function getTokenUsageStats(days: number = 30, now?: Date): {
   const summary = {
     total_input_tokens: rawSummary.total_input_tokens ?? 0,
     total_output_tokens: rawSummary.total_output_tokens ?? 0,
+    total_non_cached_input_tokens: rawSummary.total_non_cached_input_tokens ?? (rawSummary.total_input_tokens ?? 0),
+    total_all_tokens: rawSummary.total_all_tokens ?? ((rawSummary.total_input_tokens ?? 0) + (rawSummary.total_output_tokens ?? 0)),
     total_cost: rawSummary.usage_turns > 0
       && rawSummary.cost_known_turns === rawSummary.usage_turns
       ? rawSummary.known_cost
@@ -5645,20 +5758,37 @@ export function getTokenUsageStats(days: number = 30, now?: Date): {
       && rawSummary.cache_eligible_turns === rawSummary.usage_turns,
   };
 
-  // Daily bucketing: fetch raw rows and aggregate by local date in JS.
-  // This handles DST correctly because getLocalDateString uses Date's
-  // local-time methods, which account for the historical DST offset at
-  // each message's timestamp — unlike a single SQL offset modifier.
+  // Daily bucketing: fetch raw rows and aggregate by (local date, actual model) in JS.
+  // Model key uses per-turn normalized.modelId first, then session.model, never provider_name,
+  // so the chart grouping matches its "by model" legend honestly.
   const rawRows = db.prepare(`
     SELECT
       m.created_at,
-      CASE
-        WHEN COALESCE(NULLIF(s.provider_name, ''), '') != ''
-        THEN s.provider_name
-        ELSE COALESCE(NULLIF(s.model, ''), 'unknown')
-      END AS model,
+      COALESCE(
+        NULLIF(json_extract(m.token_usage, '$.normalized.modelId'), ''),
+        NULLIF(s.model, ''),
+        'unknown'
+      ) AS model,
       json_extract(m.token_usage, '$.input_tokens') AS input_tokens,
       json_extract(m.token_usage, '$.output_tokens') AS output_tokens,
+      COALESCE(
+        CASE WHEN json_extract(m.token_usage, '$.normalized.schemaVersion') = 2
+          AND json_type(m.token_usage, '$.normalized.uncachedInputTokens') IN ('integer', 'real')
+        THEN json_extract(m.token_usage, '$.normalized.uncachedInputTokens') END,
+        json_extract(m.token_usage, '$.input_tokens')
+      ) AS uncached_input_tokens,
+      COALESCE(
+        CASE WHEN json_extract(m.token_usage, '$.normalized.schemaVersion') = 2
+          AND json_type(m.token_usage, '$.normalized.cacheReadInputTokens') IN ('integer', 'real')
+        THEN json_extract(m.token_usage, '$.normalized.cacheReadInputTokens') END,
+        0
+      ) AS cache_read_tokens,
+      COALESCE(
+        CASE WHEN json_extract(m.token_usage, '$.normalized.schemaVersion') = 2
+          AND json_type(m.token_usage, '$.normalized.cacheWriteInputTokens') IN ('integer', 'real')
+        THEN json_extract(m.token_usage, '$.normalized.cacheWriteInputTokens') END,
+        0
+      ) AS cache_creation_tokens,
       CASE
         WHEN json_extract(m.token_usage, '$.normalized.schemaVersion') = 2
           AND json_extract(m.token_usage, '$.normalized.costSource') IN ('provider_reported', 'versioned_price_snapshot')
@@ -5680,12 +5810,15 @@ export function getTokenUsageStats(days: number = 30, now?: Date): {
       AND json_valid(m.token_usage) = 1
       AND json_type(m.token_usage, '$.input_tokens') IN ('integer', 'real')
       AND json_type(m.token_usage, '$.output_tokens') IN ('integer', 'real')
-      AND m.created_at >= ?
-  `).all(windowStartUTC) as Array<{
+      AND m.created_at >= ?${runtimeWhere}
+  `).all(...queryParams) as Array<{
     created_at: string;
     model: string;
     input_tokens: number;
     output_tokens: number;
+    uncached_input_tokens: number;
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
     cost: number | null;
     cost_legacy: number;
     cohort: 'stable_owner' | 'handoff';
@@ -5695,6 +5828,9 @@ export function getTokenUsageStats(days: number = 30, now?: Date): {
   const buckets = new Map<string, {
     input_tokens: number;
     output_tokens: number;
+    uncached_input_tokens: number;
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
     known_cost: number;
     usage_turns: number;
     cost_known_turns: number;
@@ -5710,6 +5846,9 @@ export function getTokenUsageStats(days: number = 30, now?: Date): {
     if (existing) {
       existing.input_tokens += row.input_tokens;
       existing.output_tokens += row.output_tokens;
+      existing.uncached_input_tokens += row.uncached_input_tokens;
+      existing.cache_read_tokens += row.cache_read_tokens;
+      existing.cache_creation_tokens += row.cache_creation_tokens;
       existing.usage_turns += 1;
       if (row.cost !== null) {
         existing.known_cost += row.cost;
@@ -5720,6 +5859,9 @@ export function getTokenUsageStats(days: number = 30, now?: Date): {
       buckets.set(key, {
         input_tokens: row.input_tokens,
         output_tokens: row.output_tokens,
+        uncached_input_tokens: row.uncached_input_tokens,
+        cache_read_tokens: row.cache_read_tokens,
+        cache_creation_tokens: row.cache_creation_tokens,
         known_cost: row.cost ?? 0,
         usage_turns: 1,
         cost_known_turns: row.cost === null ? 0 : 1,
@@ -5734,6 +5876,9 @@ export function getTokenUsageStats(days: number = 30, now?: Date): {
     model: string;
     input_tokens: number;
     output_tokens: number;
+    uncached_input_tokens: number;
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
     cost: number | null;
     cost_legacy: boolean;
     cohort: 'stable_owner' | 'handoff';
@@ -5745,6 +5890,9 @@ export function getTokenUsageStats(days: number = 30, now?: Date): {
       model,
       input_tokens: val.input_tokens,
       output_tokens: val.output_tokens,
+      uncached_input_tokens: val.uncached_input_tokens,
+      cache_read_tokens: val.cache_read_tokens,
+      cache_creation_tokens: val.cache_creation_tokens,
       cost: val.cost_known_turns === val.usage_turns ? val.known_cost : null,
       cost_legacy: val.cost_legacy,
       cohort: val.cohort,
@@ -5752,7 +5900,7 @@ export function getTokenUsageStats(days: number = 30, now?: Date): {
   }
   daily.sort((a, b) => a.date.localeCompare(b.date));
 
-  return { summary, daily };
+  return { summary, available_runtimes, daily };
 }
 
 // ==========================================
@@ -6881,6 +7029,8 @@ const ALLOWED_TASK_RUN_STATUSES: ReadonlySet<string> = new Set([
   'cancelled',
   'skipped_empty',
   'skipped_reconcile_drift',
+  'skipped_no_provider',
+  'skipped_provider_policy',
   'blocked',
   // Legacy values still accepted on read; insert path also tolerates
   // them so v6 / Phase 3 Step 3 callers don't break before they're

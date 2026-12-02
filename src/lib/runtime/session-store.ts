@@ -30,7 +30,12 @@
 
 import type { RuntimeId } from './runtime-id';
 import type { RuntimeSessionRef } from './contract';
-import { getSession, updateSdkSessionId, updateCodexThreadId } from '@/lib/db';
+import {
+  getSession,
+  updateSdkSessionId,
+  updateCodexThreadId,
+  updateAntigravitySessionId,
+} from '@/lib/db';
 
 /**
  * Resolve the runtime-side session reference for a chat session
@@ -76,6 +81,14 @@ export function getRuntimeSessionRef(
         },
       };
     }
+    case 'antigravity_runtime': {
+      const session = getSession(chatSessionId);
+      if (!session?.antigravity_session_id) return null;
+      return {
+        runtimeId: 'antigravity_runtime',
+        token: session.antigravity_session_id,
+      };
+    }
     default: {
       // Exhaustiveness — when a new RuntimeId lands here, TS will fail
       // compilation forcing the implementer to add a case.
@@ -119,6 +132,9 @@ export function setRuntimeSessionRef(
       updateCodexThreadId(chatSessionId, ref.token, providerId, mcpFingerprint);
       return;
     }
+    case 'antigravity_runtime':
+      updateAntigravitySessionId(chatSessionId, ref.token);
+      return;
     default: {
       const _: never = ref.runtimeId;
       throw new Error(`setRuntimeSessionRef: unknown runtime ${String(_)}`);
@@ -154,6 +170,9 @@ export function clearRuntimeSessionRef(
       // also clears the bound provider id so the next start writes
       // a fresh pair. Phase 8 Phase 2 — also clears the MCP fingerprint.
       updateCodexThreadId(chatSessionId, '', '', '');
+      return;
+    case 'antigravity_runtime':
+      updateAntigravitySessionId(chatSessionId, '');
       return;
     default: {
       const _: never = runtimeId;

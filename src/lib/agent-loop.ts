@@ -36,6 +36,7 @@ import { filterHistoryByCompactBoundary } from './context-compressor';
 import { wrapController } from './safe-stream';
 import { buildNativeErrorEventData } from './agent-loop-error-event';
 import { buildToolErrorResultData } from './agent-loop-tool-error';
+import { reportToolSpawnFailure } from './telemetry/tool-spawn-failure';
 import { repairIncompleteToolHistory } from './tool-history-integrity';
 import {
   createNativeTimeoutController,
@@ -292,6 +293,18 @@ export function runAgentLoop(options: AgentLoopOptions): ReadableStream<string> 
           });
           tools = assembled.tools;
           toolSystemPrompts = assembled.systemPrompts;
+        }
+
+        // Record actual mounted extensions for this turn (for in-chat "本轮挂载" UI).
+        try {
+          const { recordNativeTurnMounts } = await import('./extension-injection-matrix');
+          recordNativeTurnMounts(sessionId, {
+            workingDirectory: workingDirectory || process.cwd(),
+            externalMcpNames: Object.keys(mcpServers ?? {}),
+            builtinToolNames: Object.keys(tools),
+          });
+        } catch {
+          // Best-effort observability — never block turn execution
         }
 
         // Phase 5d Phase 2 P1 fix (2026-05-17) — augment system
@@ -844,6 +857,10 @@ export function runAgentLoop(options: AgentLoopOptions): ReadableStream<string> 
                 // Forward it as an is_error:true tool_result so the UI shows
                 // an error bubble (same channel a normal tool failure uses).
                 const errorResult = buildToolErrorResultData(event);
+                // Telemetry owns only "the tool could not launch a process".
+                // Every other thrown value here is user/script content or an
+                // already product-classified failure and must stay at 0 events.
+                reportToolSpawnFailure(event.error, event.toolName);
                 // Accounting parity with the tool-result branch: the tool WAS
                 // invoked and its error output is fed back to the model, so
                 // record it (otherwise the accumulator holds a recordToolUse

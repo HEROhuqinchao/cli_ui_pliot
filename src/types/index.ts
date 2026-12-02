@@ -85,6 +85,14 @@ export interface ChatSession {
    * stale MCP tool set. Empty string = no MCP injected / legacy thread.
    */
   codex_thread_mcp_fingerprint?: string;
+  /**
+   * Antigravity Runtime Phase 4 — ACP `sessionId` persisted immediately after
+   * `session/new` so subsequent turns after process recycle, crash, or app
+   * restart resume via `session/resume`. Empty string = no ACP session bound.
+   * UI / API code MUST NOT read or write this column directly — route through
+   * `src/lib/runtime/session-store.ts`.
+   */
+  antigravity_session_id?: string;
   project_name: string;
   /**
    * Phase 3 Step 4 — see `ChatSessionSource`. Stored as TEXT (default
@@ -645,6 +653,7 @@ export type ProviderRuntimeCompat =
   | 'codepilot_only'
   | 'native_only'
   | 'codex_account'
+  | 'antigravity_account'
   | 'media_only'
   | 'unknown';
 
@@ -1282,6 +1291,16 @@ export interface PermissionRequestEvent {
    * whose token is missing, tampered, or bound to a different request.
    */
   approvalToken?: string;
+  /**
+   * Server-advertised ACP permission options (Antigravity Runtime).
+   * When present, PermissionPrompt renders ONLY these server-provided choices
+   * instead of synthesizing a session-level "Allow for session" button.
+   */
+  acpOptions?: Array<{
+    optionId: string;
+    name: string;
+    kind: string;
+  }>;
 }
 
 export interface PermissionResponseRequest {
@@ -1929,6 +1948,10 @@ export interface ClaudeStreamOptions {
   mcpServers?: Record<string, MCPServerConfig>;
   abortController?: AbortController;
   permissionMode?: string;
+  /** Session canonical mode ('code' | 'plan') when forwarded to runtime adapters. */
+  mode?: string;
+  /** Session canonical permission profile ('default' | 'auto_review' | 'full_access'). */
+  permissionProfile?: string;
   /**
    * Phase 2 — Context Accounting Runtime Contract (2026-05-20). Names of
    * Agent Skills selected via MessageInput badges. Producer looks up via
@@ -2261,6 +2284,8 @@ export type TaskRunStatus =
   | 'cancelled'
   | 'skipped_empty'
   | 'skipped_reconcile_drift'
+  | 'skipped_no_provider'
+  | 'skipped_provider_policy'
   | 'blocked';
 
 export const TASK_RUN_STATUS_VALUES: ReadonlyArray<TaskRunStatus> = [
@@ -2271,6 +2296,8 @@ export const TASK_RUN_STATUS_VALUES: ReadonlyArray<TaskRunStatus> = [
   'cancelled',
   'skipped_empty',
   'skipped_reconcile_drift',
+  'skipped_no_provider',
+  'skipped_provider_policy',
   'blocked',
 ];
 

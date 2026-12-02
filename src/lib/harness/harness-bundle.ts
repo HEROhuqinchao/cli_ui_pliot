@@ -50,8 +50,10 @@
  */
 
 import type { RuntimeId } from '@/lib/runtime/runtime-id';
+import { requireRuntimeRegistration } from '@/lib/runtime/runtime-catalog';
 import {
   HARNESS_CAPABILITIES,
+  getCapabilityExposure,
   type CapabilityContract,
 } from './capability-contract';
 
@@ -221,25 +223,6 @@ export interface BuildHarnessBundleInput {
   readonly forceUnavailable?: ReadonlyMap<string, { reason: string; suggestedRuntime?: RuntimeId }>;
 }
 
-/**
- * Map RuntimeId → the `exposure` key in `CapabilityContract`. Identical
- * to the helper in `context-compiler.ts` (kept private to bundle for
- * dependency direction — compiler should ultimately consume bundle,
- * not the other way around).
- */
-function exposureKeyForRuntime(
-  runtimeId: RuntimeId,
-): 'claudecode_sdk' | 'native' | 'codex_proxy' {
-  switch (runtimeId) {
-    case 'claude_code':
-      return 'claudecode_sdk';
-    case 'codepilot_runtime':
-      return 'native';
-    case 'codex_runtime':
-      return 'codex_proxy';
-  }
-}
-
 /** Default trust boundary derivation. Tools that match the current
  *  Phase 5e P0 allowlist get `auto_safe`; everything else default
  *  `requires_approval`. Phase 5 mutationLevel will refine this. */
@@ -275,7 +258,7 @@ function deriveTrustBoundary(
 export function buildHarnessBundle(
   input: BuildHarnessBundleInput,
 ): HarnessBundle {
-  const exposureKey = exposureKeyForRuntime(input.runtimeId);
+  const exposureKey = requireRuntimeRegistration(input.runtimeId).exposureKey;
   const builtinMounted: BuiltinCapabilityMount[] = [];
   const unavailable: UnavailableCapability[] = [];
   const decisions: CapabilityBundleDecision[] = [];
@@ -303,7 +286,7 @@ export function buildHarnessBundle(
       // caller mounted; we follow the same rule here.
       continue;
     }
-    const exposure = cap.exposure[exposureKey];
+    const exposure = getCapabilityExposure(cap, input.runtimeId);
 
     if (exposure.kind === 'unsupported') {
       unavailable.push({

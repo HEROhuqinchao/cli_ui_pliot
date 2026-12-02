@@ -13,6 +13,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { parseSkillFile, type SkillDefinition } from './skill-parser';
+import { getDisabledSkills } from './extension-state';
 
 const SKILL_FILE_PATTERNS = ['SKILL.md', '*.md'];
 const SKILL_DIRS = [
@@ -33,30 +34,42 @@ let cacheWorkingDir: string | null = null;
  * Discover all available skills for the given working directory.
  * Results are cached per working directory.
  */
-export function discoverSkills(workingDirectory?: string): SkillDefinition[] {
+export function discoverSkills(
+  workingDirectory?: string,
+  options?: { includeDisabled?: boolean },
+): SkillDefinition[] {
   const cwd = workingDirectory || process.cwd();
 
+  let raw: SkillDefinition[];
   if (cachedSkills && cacheWorkingDir === cwd) {
-    return cachedSkills;
-  }
+    raw = cachedSkills;
+  } else {
+    const skills: SkillDefinition[] = [];
+    const seen = new Set<string>(); // dedup by name
 
-  const skills: SkillDefinition[] = [];
-  const seen = new Set<string>(); // dedup by name
+    // Scan all skill directories
+    for (const dir of getSkillDirs(cwd)) {
+      if (!fs.existsSync(dir)) continue;
 
-  // Scan all skill directories
-  for (const dir of getSkillDirs(cwd)) {
-    if (!fs.existsSync(dir)) continue;
-
-    try {
-      scanDirectory(dir, skills, seen);
-    } catch {
-      // Skip inaccessible directories
+      try {
+        scanDirectory(dir, skills, seen);
+      } catch {
+        // Skip inaccessible directories
+      }
     }
+
+    cachedSkills = skills;
+    cacheWorkingDir = cwd;
+    raw = skills;
   }
 
-  cachedSkills = skills;
-  cacheWorkingDir = cwd;
-  return skills;
+  if (options?.includeDisabled) {
+    return raw;
+  }
+
+  const disabled = getDisabledSkills();
+  if (disabled.size === 0) return raw;
+  return raw.filter((s) => !disabled.has(s.name.trim().toLowerCase()));
 }
 
 /**
@@ -75,16 +88,29 @@ export function getSkill(name: string, workingDirectory?: string): SkillDefiniti
   return skills.find(s => s.name === name || s.name.toLowerCase() === name.toLowerCase());
 }
 
+export function getNativeSkillRoots(workingDirectory?: string): string[] {
+  return getSkillDirs(workingDirectory || process.cwd());
+}
+
+/**
+ * Skill directories scanned by Claude Agent SDK via `settingSources: ['user', 'project']`.
+ * Excludes `~/.agents/skills` (scanned by CodePilot Native Runtime, not Claude Code SDK).
+ */
+export function getClaudeSdkSkillRoots(workingDirectory?: string): string[] {
+  const cwd = workingDirectory || process.cwd();
+  return [
+    path.join(cwd, '.claude', 'skills'),
+    path.join(cwd, '.claude', 'commands'),
+    path.join(os.homedir(), '.claude', 'skills'),
+    path.join(os.homedir(), '.claude', 'commands'),
+  ];
+}
+
 // ── Internal ────────────────────────────────────────────────────
 
 function getSkillDirs(cwd: string): string[] {
   return [
-    // Project-level first (higher priority)
-    path.join(cwd, '.claude', 'skills'),
-    path.join(cwd, '.claude', 'commands'),
-    // Then user-level
-    path.join(os.homedir(), '.claude', 'skills'),
-    path.join(os.homedir(), '.claude', 'commands'),
+    ...getClaudeSdkSkillRoots(cwd),
     path.join(os.homedir(), '.agents', 'skills'),
   ];
 }
